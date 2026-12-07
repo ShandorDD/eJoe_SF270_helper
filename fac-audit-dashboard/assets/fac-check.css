@@ -67,6 +67,18 @@
    little breathing room from the last reviewed card. */
 .fac-new .card:first-of-type { margin-top:4px; }
 
+/* ---------- lazy drill-down ---------- */
+.fac-expand {
+  cursor:pointer; font-family:inherit; font-size:12.5px; font-weight:700;
+  letter-spacing:.03em; padding:7px 13px; border-radius:3px;
+  border:1.5px solid var(--smalt); background:var(--white); color:var(--smalt);
+  transition:background .15s ease,color .15s ease;
+}
+.fac-expand:hover:not(:disabled) { background:var(--smalt); color:var(--white); }
+.fac-expand:disabled { opacity:.6; cursor:progress; }
+.fac-detail { margin-top:11px; }
+.fac-detail:empty { display:none; }
+
 @media (max-width:720px) {
   .fac-bar { padding:0 26px; }
   .fac-bar-inner { flex-direction:column; align-items:flex-start; }

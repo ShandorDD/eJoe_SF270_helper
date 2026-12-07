@@ -5,14 +5,20 @@
    Design notes (see skill document-review-pipeline):
    - Auth: DEMO_KEY. It is a PUBLIC, per-IP key (10 requests/hour per visitor
      IP), so shipping it in the page exposes no secret. The Captain's real key
-     (1000 req/hr) stays server-side as a nightly GitHub Action secret.
+     (1000 req/hr) stays server-side in the nightly refresh job.
    - CORS: api.fac.gov returns `access-control-allow-origin: *`, and passing
      the key as a QUERY PARAM (not the X-Api-Key header) means the browser
      sends a simple request — no preflight, no extra round trip.
-   - Budget: the demo key allows ~10 calls/hour per address, so this makes a
-     handful of calls: ONE discovery query, then at most 5 batched detail
-     queries. Each is page-limited and the UI degrades gracefully (a single
-     failed sub-query never loses the other results).
+   - BUDGET: the demo key allows only ~10 calls/hour per address, so the
+     button is deliberately frugal:
+       click  1) discovery   (1 call)  -> which report_ids are new
+       click  2) metadata    (1 call)  -> auditee, state, FY, amount
+       click  3) State lines (1 call)  -> is this a State award line
+       click  4) finding flags(1 call)  -> MW / QC / repeat
+     The long finding TEXT and the corrective-action plan are NOT fetched on
+     click — they are pulled lazily the first time a visitor expands a card.
+     Every result is cached in localStorage, so a second click (or a second
+     expand) costs ZERO API calls.
    - The State line is computed from the API's own award table
      (federal_agency_prefix = 19) — never from a model guess.
    ========================================================================== */
@@ -21,9 +27,9 @@
 
   var API = "https://api.fac.gov";
   var KEY = "DEMO_KEY";
-  var MAX_DETAIL_IDS = 8;    // reports we pull details for in one click
-  var DISCOVER_PAGES = 3;    // 1000 rows/page
-  var DETAIL_PAGES = 2;
+  var MAX_DETAIL_IDS = 6;    // reports we pull details for in one click
+  var CACHE_KEY = "fac-dos-new-audits-v1";
+  var CACHE_TTL = 6 * 3600 * 1000;   // 6 hours
 
   var btn = document.getElementById("fac-check");
   var out = document.getElementById("newaudits");
@@ -73,10 +79,10 @@
       });
   }
 
-  // Page an endpoint until exhausted. PostgREST silently truncates if you
-  // trust len(rows) alone, so we keep asking while a full page comes back.
-  // `truncated` reports whether we stopped early (we tell the user).
-  function apiAll(path, params, maxPages) {
+  // PostgREST silently truncates if you trust len(rows) alone, so we keep
+  // asking while a full page comes back. `truncated` reports whether we
+  // stopped early (we tell the user).
+  function apiAll(path, params) {
     var rows = [], offset = 0, pages = 0, truncated = false;
     function step() {
       var p = Object.assign({}, params || {});
@@ -85,8 +91,10 @@
         rows = rows.concat(batch);
         offset += batch.length;
         pages++;
-        if (batch.length === 1000 && pages < maxPages) return step();
-        if (batch.length === 1000 && pages >= maxPages) truncated = true;
+        if (batch.length === 1000) {
+          if (pages >= 2) { truncated = true; return { rows: rows, truncated: true }; }
+          return step();
+        }
         return { rows: rows, truncated: truncated };
       });
     }
@@ -99,6 +107,150 @@
     statusEl.className = "fac-status" + (kind ? " " + kind : "");
   }
 
+  // ---- local cache ------------------------------------------------------
+  function loadCache() {
+    try {
+      var raw = localStorage.getItem(CACHE_KEY);
+      if (!raw) return { reports: {}, at: 0 };
+      var c = JSON.parse(raw);
+      if (!c || typeof c !== "object") return { reports: {}, at: 0 };
+      return { reports: c.reports || {}, at: c.at || 0 };
+    } catch (e) { return { reports: {}, at: 0 }; }
+  }
+  function saveCache(c) {
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(c)); } catch (e) {}
+  }
+  var CACHE = loadCache();
+
+  function cacheGet(rid, part) {
+    var r = CACHE.reports[rid];
+    return (r && r[part]) ? r[part] : null;
+  }
+  function cacheSet(rid, part, data) {
+    var r = CACHE.reports[rid] || (CACHE.reports[rid] = {});
+    r[part] = data;
+    CACHE.at = Date.now();
+    saveCache(CACHE);
+  }
+
+  // ---- data assembly ----------------------------------------------------
+  function blank(rid, d) {
+    return {
+      rid: rid, fy: d.fy || "", accepted: d.accepted || "",
+      name: "", st: "", expended: "", programs: [],
+      findings: [], cap: "", mw: false, qc: false, repeat: false,
+      stateAward: false, loaded: { general: false, awards: false, findings: false }
+    };
+  }
+
+  function applyGeneral(r, g) {
+    r.name = g.auditee_name || r.rid;
+    r.st = g.auditee_state || "";
+    r.fy = g.audit_year || r.fy;
+    r.accepted = g.fac_accepted_date || r.accepted;
+    r.expended = g.total_amount_expended
+      ? Number(g.total_amount_expended).toLocaleString("en-US") : "";
+    if (String(g.is_internal_control_material_weakness_disclosed || "").toUpperCase() === "YES") {
+      r.mw = true;
+    }
+  }
+
+  function applyAwards(r, rows) {
+    var seen = {};
+    rows.forEach(function (a) {
+      r.stateAward = true;
+      if (a.federal_program_name) seen[a.federal_program_name] = 1;
+    });
+    r.programs = Object.keys(seen).slice(0, 6);
+  }
+
+  // The API expands one finding into one row per award; collapse by
+  // (report_id, finding reference) so counts are distinct findings, and OR
+  // the sibling flags rather than trusting the first row.
+  function applyFindings(r, rows) {
+    var flagMap = {}, order = [];
+    rows.forEach(function (f) {
+      var ref = f.reference_number || "";
+      var k = ref;
+      if (!flagMap[k]) {
+        flagMap[k] = { ref: ref, type: f.type_requirement || "", mw: false, qc: false, repeat: false };
+        order.push(k);
+      }
+      var g = flagMap[k];
+      if (Y(f.is_material_weakness)) g.mw = true;
+      if (Y(f.is_questioned_costs)) g.qc = true;
+      if (Y(f.is_repeat_finding)) g.repeat = true;
+    });
+    r.findings = order.map(function (k) { return flagMap[k]; });
+    r.findings.forEach(function (g) {
+      if (g.mw) r.mw = true;
+      if (g.qc) r.qc = true;
+      if (g.repeat) r.repeat = true;
+    });
+  }
+
+  function applyText(r, rows) {
+    var byRef = {};
+    rows.forEach(function (t) { if (t.finding_text) byRef[t.finding_ref_number] = t.finding_text; });
+    r.findings.forEach(function (g) { g.text = byRef[g.ref] || ""; });
+  }
+  function applyCap(r, rows) {
+    var byRef = {};
+    rows.forEach(function (c) { if (c.planned_action) byRef[c.finding_ref_number] = c.planned_action; });
+    r.cap = byRef[r.findings.length ? r.findings[0].ref : ""] || "";
+    r.capByRef = byRef;
+  }
+
+  // ---- rendering --------------------------------------------------------
+  function flagsHtml(r) {
+    var f = "";
+    if (r.stateAward) f += '<span class="flag state">State Award</span>';
+    if (r.mw) f += '<span class="flag mw">Material Weakness</span>';
+    if (r.qc) f += '<span class="flag qc">Questioned Cost</span>';
+    if (r.repeat) f += '<span class="flag qc">Repeat</span>';
+    if (!f) f = '<span class="noflag">no flags</span>';
+    return f;
+  }
+
+  function detailHtml(r) {
+    if (!r.findings.length) return '<div class="nofind">No findings reported (clean)</div>';
+    var first = r.findings[0];
+    var out_ = '<div class="finding"><div class="fhead"><b>' + esc(r.findings.length) +
+      " finding" + (r.findings.length === 1 ? "" : "s") +
+      '</b>' + (first.ref ? "<span>" + esc(first.ref) + "</span>" : "") +
+      (first.type ? '<span class="ftype">' + esc(first.type) + "</span>" : "") + "</div>" +
+      '<div class="fsum">' + esc(first.text || "No finding text available.") + "</div></div>";
+    if (r.cap) {
+      out_ += '<div class="dlabel">Organization response / corrective action plan</div>' +
+        '<div class="verbat">' + esc(r.cap) + "</div>";
+    }
+    return out_;
+  }
+
+  function cardHtml(r) {
+    var progs = r.programs && r.programs.length
+      ? '<div class="sabox">State programs: <b>' + esc(r.programs.join(" · ")) + "</b></div>" : "";
+    var hasDetail = r.findings.length || r.cap;
+    var toggle = hasDetail
+      ? '<button class="fac-expand" data-rid="' + esc(r.rid) + '">Show finding detail</button>' +
+        '<div class="fac-detail" id="detail-' + esc(r.rid) + '">' + detailHtml(r) + "</div>"
+      : '<div class="nofind">No findings reported (clean)</div>';
+
+    return '<article class="card sev-low fac-new-card" data-rid="' + esc(r.rid) + '">' +
+      '<div class="chead"><span class="sev" style="background:#205493">New</span>' +
+      '<div class="cinfo"><h2 class="cname">' + esc(r.name || r.rid) + "</h2>" +
+      '<div class="csub">' + esc(r.rid) + " &middot; FY" + esc(r.fy) +
+      (r.st ? " &middot; " + esc(r.st) : "") +
+      (r.accepted ? " &middot; accepted " + esc(r.accepted) : "") +
+      (r.expended ? " &middot; $" + esc(r.expended) + " expended" : "") + "</div></div>" +
+      '<a class="pdflink" href="https://app.fac.gov/dissemination/report/pdf/' + esc(r.rid) +
+      '" target="_blank" rel="noopener">PDF &#8599;</a></div>' +
+      '<div class="cflags">' + flagsHtml(r) + "</div>" +
+      progs + '<div class="findings-wrap">' + toggle + "</div>" +
+      '<div class="cfoot"><span>new &mdash; pending local review</span></div>' +
+      "</article>";
+  }
+
   function render(records, notes) {
     if (!records.length) {
       out.innerHTML = '<div class="fac-new-empty">No new Department of State audits have been filed since this page was last rebuilt.</div>';
@@ -109,47 +261,7 @@
     if (notes && notes.length) {
       html += '<p class="fac-new-warn">' + notes.map(esc).join(" &middot; ") + "</p>";
     }
-    records.forEach(function (r) {
-      var flags = "";
-      if (r.stateAward) flags += '<span class="flag state">State Award</span>';
-      if (r.mw) flags += '<span class="flag mw">Material Weakness</span>';
-      if (r.qc) flags += '<span class="flag qc">Questioned Cost</span>';
-      if (r.repeat) flags += '<span class="flag qc">Repeat</span>';
-      if (!flags) flags = '<span class="noflag">no flags</span>';
-
-      var findings = "";
-      if (r.findings.length) {
-        var first = r.findings[0];
-        findings = '<div class="finding"><div class="fhead"><b>' +
-          esc(r.findings.length) + " finding" + (r.findings.length === 1 ? "" : "s") +
-          '</b>' + (first.ref ? "<span>" + esc(first.ref) + "</span>" : "") +
-          (first.type ? '<span class="ftype">' + esc(first.type) + "</span>" : "") + "</div>" +
-          '<div class="fsum">' + esc(first.text || "No finding text available.") + "</div></div>";
-      } else {
-        findings = '<div class="nofind">No findings reported (clean)</div>';
-      }
-      var cap = r.cap
-        ? '<div class="dlabel">Organization response / corrective action plan</div>' +
-          '<div class="verbat">' + esc(r.cap) + "</div>"
-        : "";
-      var progs = r.programs && r.programs.length
-        ? '<div class="sabox">State programs: <b>' + esc(r.programs.join(" · ")) + "</b></div>"
-        : "";
-
-      html += '<article class="card sev-low fac-new-card" data-rid="' + esc(r.rid) + '">' +
-        '<div class="chead"><span class="sev" style="background:#205493">New</span>' +
-        '<div class="cinfo"><h2 class="cname">' + esc(r.name || r.rid) + "</h2>" +
-        '<div class="csub">' + esc(r.rid) + " &middot; FY" + esc(r.fy) +
-        (r.st ? " &middot; " + esc(r.st) : "") +
-        (r.accepted ? " &middot; accepted " + esc(r.accepted) : "") +
-        (r.expended ? " &middot; $" + esc(r.expended) + " expended" : "") + "</div></div>" +
-        '<a class="pdflink" href="https://app.fac.gov/dissemination/report/pdf/' + esc(r.rid) +
-        '" target="_blank" rel="noopener">PDF &#8599;</a></div>' +
-        '<div class="cflags">' + flags + "</div>" +
-        progs + '<div class="findings-wrap">' + findings + "</div>" + cap +
-        '<div class="cfoot"><span>new &mdash; pending local review</span></div>' +
-        "</article>";
-    });
+    records.forEach(function (r) { html += cardHtml(r); });
     out.innerHTML = html;
   }
 
@@ -165,27 +277,102 @@
     );
   }
 
+  // ---- lazy drill-down --------------------------------------------------
+  function expandCard(rid, btnEl) {
+    var r = CACHE.reports[rid];
+    if (!r) return;
+    var holder = document.getElementById("detail-" + rid);
+    if (!holder) return;
+
+    var need = [];
+    if (!r.loaded.findings) need.push("findings");
+    if (!r.loaded.text) need.push("text");
+    if (!r.loaded.cap) need.push("cap");
+
+    if (!need.length) {                       // fully cached: just toggle
+      holder.innerHTML = detailHtml(r);
+      holder.style.display = "";
+      btnEl.textContent = "Hide finding detail";
+      return;
+    }
+
+    btnEl.disabled = true;
+    btnEl.textContent = "Loading detail…";
+    var IN = "in.(" + rid + ")";
+    var calls = {
+      findings: apiAll("findings", { report_id: IN, select: "report_id,reference_number,is_material_weakness,is_questioned_costs,is_repeat_finding,type_requirement" }),
+      text: apiAll("findings_text", { report_id: IN, select: "report_id,finding_ref_number,finding_text" }),
+      cap: apiAll("corrective_action_plans", { report_id: IN, select: "report_id,finding_ref_number,planned_action" })
+    };
+    var wanted = need.map(function (k) { return settle(calls[k]); });
+    Promise.all(wanted).then(function (parts) {
+      need.forEach(function (k, i) {
+        if (!parts[i].ok) return;
+        var rows = parts[i].v.rows;
+        if (k === "findings") applyFindings(r, rows);
+        if (k === "text") applyText(r, rows);
+        if (k === "cap") applyCap(r, rows);
+        r.loaded[k] = true;
+        cacheSet(rid, k, rows);
+      });
+      cacheSet(rid, "flags", { mw: r.mw, qc: r.qc, repeat: r.repeat });
+      holder.innerHTML = detailHtml(r);
+      holder.style.display = "";
+      btnEl.textContent = "Hide finding detail";
+      btnEl.disabled = false;
+    }).catch(function (err) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Retry detail";
+      holder.innerHTML = '<div class="fac-new-empty fac-new-err">' +
+        esc(err && err.message === "RATE_LIMIT"
+          ? "Rate limit reached (10 requests/hour per address). Try again shortly."
+          : "Could not load the finding detail: " + (err && err.message ? err.message : "network error")) +
+        "</div>";
+    });
+  }
+
+  document.addEventListener("click", function (ev) {
+    var b = ev.target && ev.target.closest ? ev.target.closest(".fac-expand") : null;
+    if (!b) return;
+    var rid = b.getAttribute("data-rid");
+    var holder = document.getElementById("detail-" + rid);
+    if (!holder) return;
+    if (holder.style.display === "none") {
+      holder.style.display = "";
+      b.textContent = "Hide finding detail";
+    } else {
+      holder.style.display = "none";
+      b.textContent = "Show finding detail";
+    }
+    if (!holder.dataset.loaded) {
+      holder.dataset.loaded = "1";
+      expandCard(rid, b);
+    }
+  });
+
+  // ---- the main check ---------------------------------------------------
   btn.addEventListener("click", function () {
     btn.disabled = true;
     btn.classList.add("busy");
     setStatus("Checking the Federal Audit Clearinghouse for new audits…");
     out.innerHTML = "";
 
+    // 1. discovery — which report_ids are new?
     apiAll("federal_awards", {
       federal_agency_prefix: "eq.19",
       fac_accepted_date: "gte." + LOOKBACK,
       select: "report_id,audit_year,fac_accepted_date"
-    }, DISCOVER_PAGES)
+    })
       .then(function (disc) {
         var seen = {}, discovered = [];
-        disc.rows.forEach(function (r) {
-          if (!r.report_id || seen[r.report_id]) return;
-          seen[r.report_id] = 1;
-          if (!KNOWN.has(r.report_id)) {
+        disc.rows.forEach(function (x) {
+          if (!x.report_id || seen[x.report_id]) return;
+          seen[x.report_id] = 1;
+          if (!KNOWN.has(x.report_id)) {
             discovered.push({
-              rid: r.report_id,
-              fy: r.audit_year || "",
-              accepted: r.fac_accepted_date || ""
+              rid: x.report_id,
+              fy: x.audit_year || "",
+              accepted: x.fac_accepted_date || ""
             });
           }
         });
@@ -207,97 +394,70 @@
           notes.push("The lookup window was truncated; a very large backlog may hide older new filings.");
         }
 
+        // Build the record shells (reusing cached parts where we have them).
+        var recs = {};
+        ids.forEach(function (d) {
+          var rid = d.rid;
+          var r = blank(rid, d);
+          var cg = cacheGet(rid, "general");
+          var ca = cacheGet(rid, "awards");
+          var cf = cacheGet(rid, "findings");
+          if (cg) { applyGeneral(r, cg); r.loaded.general = true; }
+          if (ca) { applyAwards(r, ca); r.loaded.awards = true; }
+          if (cf) { applyFindings(r, cf); r.loaded.findings = true; }
+          recs[rid] = r;
+        });
+
+        // 2-4. metadata + State lines + finding flags. Each sub-query is
+        // allowed to fail on its own without sinking the check.
         return Promise.all([
-          settle(apiAll("general", { report_id: IN, select: "report_id,auditee_name,audit_year,auditee_state,fac_accepted_date,gaap_results,is_internal_control_material_weakness_disclosed,total_amount_expended" }, DETAIL_PAGES)),
-          settle(apiAll("federal_awards", { report_id: IN, federal_agency_prefix: "eq.19", select: "report_id,federal_program_name" }, DETAIL_PAGES)),
-          settle(apiAll("findings", { report_id: IN, select: "report_id,reference_number,is_material_weakness,is_questioned_costs,is_repeat_finding,type_requirement" }, DETAIL_PAGES)),
-          settle(apiAll("findings_text", { report_id: IN, select: "report_id,finding_ref_number,finding_text" }, DETAIL_PAGES)),
-          settle(apiAll("corrective_action_plans", { report_id: IN, select: "report_id,finding_ref_number,planned_action" }, DETAIL_PAGES))
+          settle(apiAll("general", { report_id: IN, select: "report_id,auditee_name,audit_year,auditee_state,fac_accepted_date,is_internal_control_material_weakness_disclosed,total_amount_expended" })),
+          settle(apiAll("federal_awards", { report_id: IN, federal_agency_prefix: "eq.19", select: "report_id,federal_program_name" })),
+          settle(apiAll("findings", { report_id: IN, select: "report_id,reference_number,is_material_weakness,is_questioned_costs,is_repeat_finding,type_requirement" }))
         ]).then(function (parts) {
-          var names = ["metadata", "State award lines", "finding flags", "finding text", "corrective action plans"];
+          var names = ["metadata", "State award lines", "finding flags"];
           parts.forEach(function (p, i) {
             if (!p.ok) notes.push("Could not load " + names[i] + " (" + (p.e && p.e.message ? p.e.message : "error") + ").");
             else if (p.v.truncated) notes.push(names[i] + " were truncated for very large audits.");
           });
+
           var gen = parts[0].ok ? parts[0].v.rows : [];
           var aw = parts[1].ok ? parts[1].v.rows : [];
           var fnd = parts[2].ok ? parts[2].v.rows : [];
-          var txt = parts[3].ok ? parts[3].v.rows : [];
-          var cap = parts[4].ok ? parts[4].v.rows : [];
-
-          var byId = {};
-          ids.forEach(function (d) {
-            byId[d.rid] = {
-              rid: d.rid, fy: d.fy, accepted: d.accepted, name: "", st: "",
-              expended: "", programs: [], findings: [], cap: "",
-              mw: false, qc: false, repeat: false, stateAward: false
-            };
-          });
 
           gen.forEach(function (g) {
-            var r = byId[g.report_id];
+            var r = recs[g.report_id];
             if (!r) return;
-            r.name = g.auditee_name || r.rid;
-            r.st = g.auditee_state || "";
-            r.fy = g.audit_year || r.fy;
-            r.accepted = g.fac_accepted_date || r.accepted;
-            r.expended = g.total_amount_expended
-              ? Number(g.total_amount_expended).toLocaleString("en-US") : "";
-            r.mw = String(g.is_internal_control_material_weakness_disclosed || "").toUpperCase() === "YES";
+            applyGeneral(r, g);
+            r.loaded.general = true;
+            cacheSet(g.report_id, "general", g);
           });
-
-          var progs = {};
+          var byAw = {};
           aw.forEach(function (a) {
-            var r = byId[a.report_id];
+            byAw[a.report_id] = byAw[a.report_id] || [];
+            byAw[a.report_id].push(a);
+          });
+          Object.keys(byAw).forEach(function (rid) {
+            var r = recs[rid];
             if (!r) return;
-            r.stateAward = true;
-            if (a.federal_program_name) {
-              progs[a.report_id] = progs[a.report_id] || {};
-              progs[a.report_id][a.federal_program_name] = 1;
-            }
+            applyAwards(r, byAw[rid]);
+            r.loaded.awards = true;
+            cacheSet(rid, "awards", byAw[rid]);
           });
-          Object.keys(progs).forEach(function (rid) {
-            if (byId[rid]) byId[rid].programs = Object.keys(progs[rid]).slice(0, 6);
-          });
-
-          // The API expands one finding into one row per award; collapse by
-          // (report_id, finding reference) so counts are distinct findings.
-          var flagMap = {}, order = [];
+          var byF = {};
           fnd.forEach(function (f) {
-            var r = byId[f.report_id];
+            byF[f.report_id] = byF[f.report_id] || [];
+            byF[f.report_id].push(f);
+          });
+          Object.keys(byF).forEach(function (rid) {
+            var r = recs[rid];
             if (!r) return;
-            var ref = f.reference_number || "";
-            var k = f.report_id + "|" + ref;
-            if (!flagMap[k]) {
-              flagMap[k] = {
-                report_id: f.report_id, ref: ref, type: f.type_requirement || "",
-                mw: false, qc: false, repeat: false, text: "", cap: ""
-              };
-              order.push(k);
-            }
-            var g = flagMap[k];
-            if (Y(f.is_material_weakness)) g.mw = true;
-            if (Y(f.is_questioned_costs)) g.qc = true;
-            if (Y(f.is_repeat_finding)) g.repeat = true;
-          });
-          txt.forEach(function (t) {
-            var k = t.report_id + "|" + t.finding_ref_number;
-            if (flagMap[k] && t.finding_text) flagMap[k].text = t.finding_text;
-          });
-          cap.forEach(function (c) {
-            var k = c.report_id + "|" + c.finding_ref_number;
-            if (flagMap[k] && c.planned_action && !flagMap[k].cap) flagMap[k].cap = c.planned_action;
-          });
-          order.forEach(function (k) {
-            var g = flagMap[k], r = byId[g.report_id];
-            if (!r) return;
-            r.findings.push(g);
-            if (g.mw) r.mw = true;
-            if (g.qc) r.qc = true;
-            if (g.repeat) r.repeat = true;
+            applyFindings(r, byF[rid]);
+            r.loaded.findings = true;
+            cacheSet(rid, "findings", byF[rid]);
           });
 
-          var records = ids.map(function (d) { return byId[d.rid]; });
+          var records = ids.map(function (d) { return recs[d.rid]; });
           setStatus("Checked the Clearinghouse — " + records.length + " new audit(s) found.", "ok");
           render(records, notes);
           btn.disabled = false; btn.classList.remove("busy");
