@@ -28,7 +28,7 @@
   var API = "https://api.fac.gov";
   var KEY = "DEMO_KEY";
   var MAX_DETAIL_IDS = 6;    // reports we pull details for in one click
-  var CACHE_KEY = "fac-dos-new-audits-v1";
+  var CACHE_KEY = "fac-dos-new-audits-v2";   // v2: single RECORDS registry
   var CACHE_TTL = 6 * 3600 * 1000;   // 6 hours
 
   var btn = document.getElementById("fac-check");
@@ -108,29 +108,48 @@
   }
 
   // ---- local cache ------------------------------------------------------
+  // RECORDS is the single source of truth for a report's fetched parts.
+  // The cache and the live records MUST be the same objects, otherwise the
+  // drill-down reads an empty shell and silently fetches nothing.
   function loadCache() {
     try {
       var raw = localStorage.getItem(CACHE_KEY);
-      if (!raw) return { reports: {}, at: 0 };
+      if (!raw) return {};
       var c = JSON.parse(raw);
-      if (!c || typeof c !== "object") return { reports: {}, at: 0 };
-      return { reports: c.reports || {}, at: c.at || 0 };
-    } catch (e) { return { reports: {}, at: 0 }; }
+      return (c && typeof c === "object" && c.records) ? c.records : {};
+    } catch (e) { return {}; }
   }
-  function saveCache(c) {
-    try { localStorage.setItem(CACHE_KEY, JSON.stringify(c)); } catch (e) {}
+  function saveCache() {
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), records: RECORDS }));
+    } catch (e) {}
   }
-  var CACHE = loadCache();
+  var RECORDS = loadCache();
 
-  function cacheGet(rid, part) {
-    var r = CACHE.reports[rid];
-    return (r && r[part]) ? r[part] : null;
+  function recGet(rid) {
+    if (!RECORDS[rid]) RECORDS[rid] = blank(rid, {});
+    if (!RECORDS[rid].loaded) RECORDS[rid].loaded = {};
+    var r = RECORDS[rid];
+    // Re-apply cached raw parts to the derived state, so a record restored
+    // from localStorage shows its text and flags without another fetch.
+    if (r.findings_raw && r.findings_raw.length && (!r.findings || !r.findings.length)) {
+      applyFindings(r, r.findings_raw);
+      r.loaded.findings = true;
+    }
+    if (r.text_raw && r.text_raw.length && r.findings.length) {
+      applyText(r, r.text_raw);
+      r.loaded.text = true;
+    }
+    if (r.cap_raw && r.cap_raw.length && r.findings.length) {
+      applyCap(r, r.cap_raw);
+      r.loaded.cap = true;
+    }
+    return r;
   }
   function cacheSet(rid, part, data) {
-    var r = CACHE.reports[rid] || (CACHE.reports[rid] = {});
+    var r = recGet(rid);
     r[part] = data;
-    CACHE.at = Date.now();
-    saveCache(CACHE);
+    saveCache();
   }
 
   // ---- data assembly ----------------------------------------------------
@@ -279,8 +298,7 @@
 
   // ---- lazy drill-down --------------------------------------------------
   function expandCard(rid, btnEl) {
-    var r = CACHE.reports[rid];
-    if (!r) return;
+    var r = recGet(rid);
     var holder = document.getElementById("detail-" + rid);
     if (!holder) return;
 
@@ -313,9 +331,12 @@
         if (k === "text") applyText(r, rows);
         if (k === "cap") applyCap(r, rows);
         r.loaded[k] = true;
-        cacheSet(rid, k, rows);
+        // Raw rows go under a dedicated key — `r.findings` holds the
+        // DERIVED (deduped) array, and overwriting it would corrupt the
+        // record on the next cache read.
+        cacheSet(rid, k + "_raw", rows);
       });
-      cacheSet(rid, "flags", { mw: r.mw, qc: r.qc, repeat: r.repeat });
+      saveCache();
       holder.innerHTML = detailHtml(r);
       holder.style.display = "";
       btnEl.textContent = "Hide finding detail";
@@ -398,10 +419,13 @@
         var recs = {};
         ids.forEach(function (d) {
           var rid = d.rid;
-          var r = blank(rid, d);
-          var cg = cacheGet(rid, "general");
-          var ca = cacheGet(rid, "awards");
-          var cf = cacheGet(rid, "findings");
+          var r = recGet(rid);
+          r.rid = rid;
+          r.fy = d.fy || r.fy;
+          r.accepted = d.accepted || r.accepted;
+          var cg = r.general;
+          var ca = r.awards;
+          var cf = r.findings_raw;
           if (cg) { applyGeneral(r, cg); r.loaded.general = true; }
           if (ca) { applyAwards(r, ca); r.loaded.awards = true; }
           if (cf) { applyFindings(r, cf); r.loaded.findings = true; }
@@ -454,7 +478,9 @@
             if (!r) return;
             applyFindings(r, byF[rid]);
             r.loaded.findings = true;
-            cacheSet(rid, "findings", byF[rid]);
+            // Raw rows under a dedicated key: `r.findings` is the DERIVED
+            // (deduped) array and must not be overwritten by raw rows.
+            cacheSet(rid, "findings_raw", byF[rid]);
           });
 
           var records = ids.map(function (d) { return recs[d.rid]; });
