@@ -1,0 +1,11 @@
+/* U.S. Department of State brand typography.
+   EB Garamond + Open Sans per brand.state.gov visual styles.
+   NOTE: do not use Open Sans Condensed. Variable fonts, self-hosted. */
+@font-face{font-family:'EB Garamond';font-style:italic;font-weight:400 800;font-display:swap;src:url('fonts/EBGaramond-italic-latin-ext.woff2') format('woff2');}
+@font-face{font-family:'EB Garamond';font-style:italic;font-weight:400 800;font-display:swap;src:url('fonts/EBGaramond-italic-latin.woff2') format('woff2');}
+@font-face{font-family:'EB Garamond';font-style:normal;font-weight:400 800;font-display:swap;src:url('fonts/EBGaramond-normal-latin-ext.woff2') format('woff2');}
+@font-face{font-family:'EB Garamond';font-style:normal;font-weight:400 800;font-display:swap;src:url('fonts/EBGaramond-normal-latin.woff2') format('woff2');}
+@font-face{font-family:'Open Sans';font-style:italic;font-weight:400 800;font-display:swap;src:url('fonts/OpenSans-italic-latin-ext.woff2') format('woff2');}
+@font-face{font-family:'Open Sans';font-style:italic;font-weight:400 800;font-display:swap;src:url('fonts/OpenSans-italic-latin.woff2') format('woff2');}
+@font-face{font-family:'Open Sans';font-style:normal;font-weight:400 800;font-display:swap;src:url('fonts/OpenSans-normal-latin-ext.woff2') format('woff2');}
+@font-face{font-family:'Open Sans';font-style:normal;font-weight:400 800;font-display:swap;src:url('fonts/OpenSans-normal-latin.woff2') format('woff2');}
